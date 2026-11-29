@@ -93,3 +93,16 @@ calculation to `÷`. Its producer pins ICK
 passed using that frontend: the original behavior/receipt suite returned `ok`,
 and all 13 parser scenarios matched across 26 executions. The frozen source
 and the shell-language fixtures remain unchanged.
+
+## Native package qualification
+
+The native CI producer archives its tested executable for Ubuntu 24.04 x86-64
+with the exact Ike and ICK source revisions and executable hashes. A fresh job
+downloads the archive, checks its digest and file layout, inspects its ELF
+loader and libc dependencies, and runs the unpacked binary from a separate
+working directory. It checks one recipe's output and complete receipt, and a
+missing dependency must fail with the corresponding diagnostic.
+
+The archive and replay evidence are CI artifacts for this host environment.
+Cat Food admission, other Linux distributions and Grease recipe execution each
+require their own qualification.
