@@ -6,10 +6,16 @@ on:
 permissions:
   contents: read
 
+env:
+  IKE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+  ICK_SOURCE_SHA: c61e448251744a2f40ad743ebef1a027bdcd2f9d
+
 jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    outputs:
+      host-archive-sha256: ${{ steps.host-package.outputs.sha256 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -46,3 +52,152 @@ jobs:
         run: |
           "${{ steps.ick.outputs.compiler }}" ${{ steps.ick.outputs.link_flags }} -std=c17 -O2 -Wall -Wextra -Werror _/ci/ai-ci/src/aici.c -o "$RUNNER_TEMP/aici-icky"
           "$RUNNER_TEMP/aici-icky" suite _/ci/suite.tsv .
+      - name: Archive the tested Linux x86-64 Ike executable
+        id: host-package
+        shell: sh
+        env:
+          ICK: ${{ steps.ick.outputs.compiler }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$IKE_SOURCE_SHA"
+          test "$(git -C .ick-host-source rev-parse HEAD)" = "$ICK_SOURCE_SHA"
+          test "$("$ICK" -dumpmachine)" = x86_64-pc-linux-gnu
+          git diff --quiet HEAD -- ike.c
+
+          umask 022
+          package="$RUNNER_TEMP/ike-host-package"
+          stage="$package/stage"
+          mkdir -p "$stage/bin" "$stage/share/ike"
+          install -m 0755 ike "$stage/bin/ike"
+          frontend=$("$ICK" -print-prog-name=cc1)
+          digest() {
+            line=$(sha256sum "$1") || return
+            printf '%s\n' "${line%% *}"
+          }
+          source_sha=$(digest ike.c)
+          driver_sha=$(digest "$ICK")
+          frontend_sha=$(digest "$frontend")
+          executable_sha=$(digest "$stage/bin/ike")
+          {
+            printf 'schema\tike-host-package-v1\n'
+            printf 'source_commit\t%s\n' "$IKE_SOURCE_SHA"
+            printf 'source_sha256\t%s\n' "$source_sha"
+            printf 'ick_source_commit\t%s\n' "$ICK_SOURCE_SHA"
+            printf 'ick_driver_sha256\t%s\n' "$driver_sha"
+            printf 'ick_frontend_sha256\t%s\n' "$frontend_sha"
+            printf 'executable_sha256\t%s\n' "$executable_sha"
+            printf 'target\tx86_64-linux-gnu\nplatform\tubuntu-24.04\n'
+          } > "$stage/share/ike/build.tsv"
+          archive="$package/ike-linux-x86_64.tar.gz"
+          epoch=$(git show -s --format=%ct HEAD)
+          tar -C "$stage" --format=ustar --owner=0 --group=0 --numeric-owner \
+            --mtime="@$epoch" -czf "$archive" bin/ike share/ike/build.tsv
+          archive_sha=$(digest "$archive")
+          printf 'sha256=%s\n' "$archive_sha" >> "$GITHUB_OUTPUT"
+      - name: Upload the exact host archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ike-linux-x86_64-${{ env.IKE_SOURCE_SHA }}
+          path: ${{ runner.temp }}/ike-host-package/ike-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  host-package-consumer:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ike-linux-x86_64-${{ env.IKE_SOURCE_SHA }}
+          path: ${{ runner.temp }}/ike-host-download
+      - name: Verify and execute only the archived Ike binary
+        shell: sh
+        env:
+          ARCHIVE_SHA: ${{ needs.test.outputs.host-archive-sha256 }}
+        run: |
+          evidence="$RUNNER_TEMP/ike-host-evidence"
+          install_dir="$RUNNER_TEMP/ike relocated package"
+          consumer_dir="$RUNNER_TEMP/ike consumer fixture"
+          mkdir "$evidence" "$install_dir" "$consumer_dir"
+          cd "$RUNNER_TEMP/ike-host-download"
+          archive=ike-linux-x86_64.tar.gz
+          printf '%s  %s\n' "$ARCHIVE_SHA" "$archive" > "$evidence/archive.sha256"
+          sha256sum --strict -c "$evidence/archive.sha256"
+
+          tar -tzf "$archive" > "$evidence/members.txt"
+          printf '%s\n' bin/ike share/ike/build.tsv | cmp - "$evidence/members.txt"
+          tar -tvzf "$archive" > "$evidence/tar-listing.txt"
+          cut -c 1-10 "$evidence/tar-listing.txt" > "$evidence/modes.txt"
+          printf '%s\n' -rwxr-xr-x -rw-r--r-- | cmp - "$evidence/modes.txt"
+          tar -C "$install_dir" --no-same-owner --no-same-permissions -xzf "$archive"
+          binary="$install_dir/bin/ike"
+          build="$install_dir/share/ike/build.tsv"
+          awk -F '\t' '
+            BEGIN {
+              count = split("schema source_commit source_sha256 ick_source_commit ick_driver_sha256 ick_frontend_sha256 executable_sha256 target platform", keys, " ")
+            }
+            NF != 2 || $1 != keys[NR] { exit 1 }
+            $1 ~ /_sha256$/ && (length($2) != 64 || $2 !~ /^[0-9a-f]+$/) { exit 1 }
+            END { if (NR != count) exit 1 }
+          ' "$build"
+          grep -Fqx "$(printf 'schema\tike-host-package-v1')" "$build"
+          grep -Fqx "$(printf 'source_commit\t%s' "$IKE_SOURCE_SHA")" "$build"
+          grep -Fqx "$(printf 'ick_source_commit\t%s' "$ICK_SOURCE_SHA")" "$build"
+          grep -Fqx "$(printf 'target\tx86_64-linux-gnu')" "$build"
+          grep -Fqx "$(printf 'platform\tubuntu-24.04')" "$build"
+          executable_sha=$(sha256sum "$binary" | cut -d ' ' -f 1)
+          grep -Fqx "$(printf 'executable_sha256\t%s' "$executable_sha")" "$build"
+          cp "$build" "$evidence/build.tsv"
+
+          LC_ALL=C readelf -hW "$binary" > "$evidence/elf-header.txt"
+          LC_ALL=C readelf -lW "$binary" > "$evidence/elf-program.txt"
+          LC_ALL=C readelf -dW "$binary" > "$evidence/elf-dynamic.txt"
+          LC_ALL=C readelf -VW "$binary" > "$evidence/elf-versions.txt"
+          grep -Eq 'Class:[[:space:]]+ELF64$' "$evidence/elf-header.txt"
+          grep -Eq 'Machine:[[:space:]]+Advanced Micro Devices X86-64$' "$evidence/elf-header.txt"
+          loader=/lib64/ld-linux-x86-64.so.2
+          grep -Fq "[Requesting program interpreter: $loader]" "$evidence/elf-program.txt"
+          sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p' "$evidence/elf-dynamic.txt" > "$evidence/needed.txt"
+          printf 'libc.so.6\n' | cmp - "$evidence/needed.txt"
+          env -i PATH=/usr/bin:/bin "$loader" --list "$binary" > "$evidence/loader.txt"
+          libc=$(awk '$1 == "libc.so.6" && $2 == "=>" { print $3 }' "$evidence/loader.txt")
+          LC_ALL=C readelf -dW "$libc" > "$evidence/libc-dynamic.txt"
+          sed -n 's/.*(NEEDED).*\[\([^]]*\)\].*/\1/p' "$evidence/libc-dynamic.txt" > "$evidence/libc-needed.txt"
+          printf '%s\n' "${loader##*/}" | cmp - "$evidence/libc-needed.txt"
+          sha256sum "$loader" "$libc" /bin/sh /usr/bin/cp > "$evidence/host-runtime.sha256"
+
+          cd "$consumer_dir"
+          printf 'exact archived Ike\n' > input.txt
+          printf 'output.txt depends on input.txt\n    /usr/bin/cp input.txt output.txt\n' > Ikefile
+          ikeref=$(sha256sum Ikefile | cut -d ' ' -f 1)
+          env -i PATH=/usr/bin:/bin IKE_RECEIPT="$evidence/recipe.tsv" \
+            IKE_IKEFILE_IDENTITY="sha256:$ikeref" "$binary" output.txt > "$evidence/recipe.log"
+          cmp input.txt output.txt
+          printf '/usr/bin/cp input.txt output.txt\n' | cmp - "$evidence/recipe.log"
+          hex() {
+            printf '%s' "$1" | od -An -v -t x1 | tr -d ' \n'
+          }
+          target=$(hex output.txt)
+          {
+            printf 'schema\tike-build-v1\n'
+            printf 'selected_target_hex\t%s\n' "$target"
+            printf 'ikefile_identity_hex\t%s\n' "$(hex "sha256:$ikeref")"
+            printf 'recipe_runner_mode\tposix-system\n'
+            printf 'recipe_runner_identity_hex\t%s\n' "$(hex 'POSIX-system()')"
+            printf 'rule\t0\t%s\n' "$target"
+            printf 'recipe\t1\t%s\t%s\t0\n' "$target" "$(hex '/usr/bin/cp input.txt output.txt')"
+            printf 'final_result\tPASS\n'
+          } > "$evidence/expected-recipe.tsv"
+          cmp "$evidence/expected-recipe.tsv" "$evidence/recipe.tsv"
+          rm input.txt output.txt
+          status=0
+          env -i PATH=/usr/bin:/bin "$binary" output.txt > "$evidence/refusal.stdout" \
+            2> "$evidence/refusal.stderr" || status=$?
+          test "$status" = 1
+          test ! -e output.txt
+          grep -Fqx "ike: missing dependency 'input.txt' for 'output.txt'" "$evidence/refusal.stderr"
+      - name: Upload archived-binary replay evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ike-linux-x86_64-replay-${{ env.IKE_SOURCE_SHA }}
+          path: ${{ runner.temp }}/ike-host-evidence
+          if-no-files-found: error
